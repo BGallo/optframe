@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: MIT
+#include <OptFCore/EA/RK/FDecoderOpRK.hpp>
 #include <OptFCore/FConstructive.hpp>
 #include <OptFCore/FEvaluator.hpp>
 #include <OptFCore/FMove.hpp>
 #include <OptFCore/FNS.hpp>
+#include <OptFrame/Heuristics/EA/RK/BRKGA.hpp>
 #include <OptFrame/Heuristics/ILS/ILSL.hpp>
 #include <OptFrame/Heuristics/SA/BasicSA.hpp>
 #include <OptFrame/Search/InitialSearch.hpp>
 #include <chrono>
 #include <cmath>
+#include <deque>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -32,6 +35,7 @@ std::ostream& operator<<(std::ostream& out, const State& state) {
 struct Edit {
   bool placement;
   int first, second;
+  bool operator==(const Edit&) const = default;
 
   friend std::ostream& operator<<(std::ostream& out, const Edit& edit) {
     return out << (edit.placement ? "placement " : "swap ") << edit.first << ' '
@@ -47,6 +51,120 @@ Edit apply(const Edit& edit, State& state) {
   }
   std::swap(genome.order[edit.first], genome.order[edit.second]);
   return edit;
+}
+
+template <class SampleEdit>
+State tabuSearch(State initial, const SampleEdit& sample,
+                 Evaluator<Genome, Eval, State>& evaluator,
+                 const StopCriteria<Eval>& stop) {
+  constexpr int sampleSize = 16;
+  constexpr int tenure = 7;
+  State best = initial;
+  State current = std::move(initial);
+  std::deque<Edit> tabu;
+  while (!stop.shouldStop()) {
+    std::optional<State> next;
+    Edit undo{};
+    for (int i = 0; i < sampleSize && !stop.shouldStop(); ++i) {
+      const Edit edit = sample(current);
+      State candidate = current;
+      const Edit reverse = apply(edit, candidate);
+      candidate.second = evaluator.evaluate(candidate.first);
+      const bool improvesBest =
+          evaluator.betterStrict(candidate.second, best.second);
+      if (!improvesBest &&
+          std::find(tabu.begin(), tabu.end(), edit) != tabu.end())
+        continue;
+      if (!next || evaluator.betterStrict(candidate.second, next->second)) {
+        next = std::move(candidate);
+        undo = reverse;
+      }
+    }
+    if (!next) {
+      tabu.clear();
+      continue;
+    }
+    current = std::move(*next);
+    if (evaluator.betterStrict(current.second, best.second)) best = current;
+    tabu.push_back(undo);
+    if (tabu.size() > tenure) tabu.pop_front();
+  }
+  return best;
+}
+
+using Keys = std::vector<double>;
+using KeyState = std::pair<Keys, Eval>;
+
+class AnchoredPopulation final : public RandomKeysInitEPop<Eval> {
+  Keys anchor;
+  sref<RandGen> random;
+  bool initial = true;
+
+ public:
+  AnchoredPopulation(Keys anchor, sref<RandGen> random)
+      : RandomKeysInitEPop<Eval>(anchor.size(), random),
+        anchor(std::move(anchor)),
+        random(random) {}
+
+  VEPopulation<KeyState> generateEPopulation(unsigned count,
+                                             double seconds) override {
+    auto population =
+        RandomKeysInitEPop<Eval>::generateEPopulation(count, seconds);
+    if (initial) {
+      initial = false;
+      population.front().first = anchor;
+      for (unsigned i = 1; i < count; ++i)
+        for (size_t k = 0; k < anchor.size(); ++k)
+          if (random->rand01() >= 0.02) population[i].first[k] = anchor[k];
+    }
+    return population;
+  }
+};
+
+State brkgaSearch(const Problem& problem, State best,
+                  Evaluator<Genome, Eval, State>& evaluator,
+                  sref<RandGen> random, const StopCriteria<Eval>& stop) {
+  const size_t size = problem.jobs.size();
+  Keys anchor(2 * size);
+  for (size_t rank = 0; rank < size; ++rank) {
+    int j = best.first.order[rank];
+    anchor[j] = (rank + 0.5) / size;
+    anchor[size + j] =
+        (best.first.option[j] + 0.5) / problem.jobs[j].options.size();
+  }
+  sref<InitialEPopulation<KeyState>> population{
+      new AnchoredPopulation(std::move(anchor), random)};
+  sref<DecoderRandomKeys<State, double>> decoder{
+      new FDecoderOpRK<State, double, MinOrMax::MINIMIZE>{
+          [&](const Keys& keys,
+              bool needsSolution) -> std::pair<Eval, std::optional<Genome>> {
+            // RKGA checks the stop condition between generations. Keep only
+            // evaluated candidates, including those from its last partial
+            // batch.
+            if (stop.shouldStop())
+              return {Eval{std::numeric_limits<double>::max()},
+                      needsSolution ? std::optional{best.first} : std::nullopt};
+            Genome genome;
+            genome.order.resize(size);
+            std::iota(genome.order.begin(), genome.order.end(), 0);
+            std::sort(genome.order.begin(), genome.order.end(),
+                      [&](int a, int b) {
+                        return std::pair{keys[a], a} < std::pair{keys[b], b};
+                      });
+            for (size_t j = 0; j < size; ++j)
+              genome.option.push_back(keys[size + j] *
+                                      problem.jobs[j].options.size());
+            Eval value = evaluator.evaluate(genome);
+            if (evaluator.betterStrict(value, best.second))
+              best = {genome, value};
+            return {value, needsSolution ? std::optional{std::move(genome)}
+                                         : std::nullopt};
+          }}};
+  BRKGA<State> ga(decoder, population, 50, std::numeric_limits<int>::max(), 0.2,
+                  0.2, 0.7, random);
+  ga.setMessageLevel(modlog::LogLevel::Disabled);
+  ga.search(stop);
+  return best;
 }
 
 class SampledDescent final : public LocalSearch<State> {
@@ -105,23 +223,29 @@ State search(const Problem& problem, const std::string& method, double alpha,
         ++evaluations;
         return Eval{problem.score(problem.decode(genome), alpha)};
       }}};
-  sref<NS<State>> neighborhood{new FNS<State>{[&](const State& state) {
+  StopCriteria<Eval> stop{[&](const auto&) { return evaluations >= budget; }};
+  if (method == "brkga")
+    return brkgaSearch(problem, initial, *evaluator, random, stop);
+  auto sample = [&](const State& state) -> Edit {
     if (!mutableJobs.empty() && (size < 2 || random->rand(2) == 0)) {
       int j = mutableJobs[random->rand(mutableJobs.size())];
       int option = random->rand(problem.jobs[j].options.size() - 1);
       if (option >= state.first.option[j]) ++option;
-      return std::make_unique<FMove<Edit, State>>(Edit{true, j, option}, apply);
+      return {true, j, option};
     }
     int a = random->rand(size);
     int b = random->rand(size - 1);
     if (b >= a) ++b;
-    return std::make_unique<FMove<Edit, State>>(Edit{false, a, b}, apply);
+    return {false, std::min(a, b), std::max(a, b)};
+  };
+  if (method == "tabu") return tabuSearch(initial, sample, *evaluator, stop);
+  sref<NS<State>> neighborhood{new FNS<State>{[&](const State& state) {
+    return std::make_unique<FMove<Edit, State>>(sample(state), apply);
   }}};
   sref<Constructive<Genome>> constructive{
       new FConstructive<Genome>{[&]() { return initial.first; }}};
   sref<InitialSearch<State>> start{
       new BasicInitialSearch<State>(constructive, evaluator)};
-  StopCriteria<Eval> stop{[&](const auto&) { return evaluations >= budget; }};
 
   if (method == "sa") {
     BasicSA<State> sa(evaluator, start, neighborhood, 0.9, budget / 70, 0.05,
@@ -143,12 +267,13 @@ int main(int argc, char** argv) {
   try {
     if (argc != 5)
       throw std::runtime_error(
-          "Usage: fedhpc-optframe anchor|sa|ils ALPHA SEED BUDGET");
+          "Usage: fedhpc-optframe anchor|sa|ils|tabu|brkga ALPHA SEED BUDGET");
     const std::string method = argv[1];
     const double alpha = std::stod(argv[2]);
     const auto seed = std::stoul(argv[3]);
     const int budget = std::stoi(argv[4]);
-    if ((method != "anchor" && method != "sa" && method != "ils") ||
+    if ((method != "anchor" && method != "sa" && method != "ils" &&
+         method != "tabu" && method != "brkga") ||
         !std::isfinite(alpha) || alpha < 0 || alpha > 1 || budget < 1 ||
         seed > std::numeric_limits<unsigned>::max())
       throw std::runtime_error("Invalid method, alpha, seed or budget");

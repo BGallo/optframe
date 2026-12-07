@@ -171,12 +171,13 @@ inline Problem readProblem(std::istream& input) {
   problem.cheapSeed = readSeed(input, problem.jobs);
   const auto fast = problem.decode(problem.fastSeed);
   const auto cheap = problem.decode(problem.cheapSeed);
-  if (fast.missing || cheap.missing || fast.completion != problem.fastest ||
-      fast.cost != problem.fastestCost ||
-      cheap.completion != problem.cheapest ||
-      cheap.cost != problem.cheapestCost)
-    throw std::runtime_error(
-        "Reference points disagree with decoded schedules");
+  for (const auto& schedule : {fast, cheap})
+    if (schedule.missing || schedule.completion < problem.fastest ||
+        schedule.completion > problem.cheapest ||
+        schedule.cost < problem.cheapestCost ||
+        schedule.cost > problem.fastestCost)
+      throw std::runtime_error(
+          "Initial schedule lies outside reference bounds");
   return problem;
 }
 }  // namespace fedhpc

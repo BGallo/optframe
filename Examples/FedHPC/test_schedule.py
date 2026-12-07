@@ -64,7 +64,7 @@ def solve(payload, method, alpha, budget=500):
 
 class ScheduleTest(unittest.TestCase):
     def test_search_reaches_interior_optimum(self):
-        for method in ("sa", "ils"):
+        for method in ("sa", "ils", "tabu", "brkga"):
             with self.subTest(method=method):
                 score, evaluations, assignment = solve(TRADEOFF, method, 0.5)
                 self.assertAlmostEqual(score, 7 / 18)
@@ -80,17 +80,27 @@ class ScheduleTest(unittest.TestCase):
                 self.assertEqual(solve(TRADEOFF, "sa", alpha), (0, 0, expected))
 
     def test_degenerate_nonzero_cost_and_cloud_overrun(self):
-        for method in ("anchor", "sa", "ils"):
+        for method in ("anchor", "sa", "ils", "tabu", "brkga"):
             with self.subTest(method=method):
                 self.assertEqual(solve(DEGENERATE, method, 0.5), (0, 0, [(0, 2)]))
 
     def test_single_evaluation_budget(self):
-        for method in ("sa", "ils"):
+        for method in ("sa", "ils", "tabu", "brkga"):
             with self.subTest(method=method):
                 score, evaluations, _ = solve(TRADEOFF, method, 0.5, budget=1)
                 self.assertTrue(math.isfinite(score))
                 self.assertLessEqual(score, 0.5)
                 self.assertEqual(evaluations, 1)
+
+    def test_feasible_start_inside_archived_reference_bounds(self):
+        # Both supplied starts use the mixed interior schedule, while the
+        # reference points still describe the fastest and cheapest schedules.
+        header = TRADEOFF.split("12 9 21 0\n", 1)[0]
+        payload = header + "12 9 21 0\n" + "1 0\n0 0\n0 7\n" * 2
+        score, evaluations, assignment = solve(payload, "anchor", 0.5)
+        self.assertAlmostEqual(score, 7 / 18)
+        self.assertEqual(evaluations, 0)
+        self.assertEqual(assignment, [(1, 0), (0, 0), (0, 7)])
 
 
 if __name__ == "__main__":
