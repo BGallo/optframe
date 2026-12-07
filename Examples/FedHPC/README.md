@@ -42,6 +42,19 @@ returns the starting schedule.
   individuals, 20% elites, 20% random immigrants and 70% inheritance from the
   elite parent per key. The initial population contains the starting
   schedule and copies with each key randomized independently at 2%.
+- `lahc` uses late-acceptance hill climbing. A move may match or improve
+  the current score or the score stored 64 steps earlier.
+- `vns` uses variable-neighborhood search. It shakes the best solution
+  with one job insertion, four mixed moves, or eight mixed moves, then
+  applies sampled first-improvement descent with a 32-miss limit. An
+  improvement resets the shake to the first neighborhood.
+- `grasp` uses greedy randomized construction followed by sampled descent.
+  Each restart draws the next job from the first four remaining jobs in
+  the seed order and places it from a restricted list of feasible options.
+  The list contains placements within 8% of the range of their incremental
+  scores from the lowest score. Each construction blends the target alpha
+  with a fresh uniform draw. Descent evaluates the resulting schedule with
+  the target alpha.
 
 ## Build and verify
 
@@ -104,31 +117,32 @@ recorded explicitly. A zero-range instance yields score zero without search.
 Timing with multiple workers measures elapsed time under concurrent load.
 
 All 108 instances (964 or 3,340 jobs each) matched the workload manifest and
-produced 4,212 schedules that passed validation. The 324 instance–alpha
+produced 7,128 schedules that passed validation. The 324 instance–alpha
 cases included 236 with a certified positive optimum, 63 with a zero
 optimum, and 25 with an uncertified reference or weighted optimum. The table
 uses the 236 cases with a certified positive optimum and all three seeds
 for each search. Median search time excludes the shared starting schedule,
-which took 2.061 s at the median on those cases.
+which took 1.813 s at the median on those cases.
 
-| Method | Median gap to optimum | Median search time |
-| --- | ---: | ---: |
-| Starting schedule | 53.83% | |
-| Simulated annealing | 44.06% | 0.707 s |
-| Iterated local search | 19.78% | 0.574 s |
-| Tabu search | 18.84% | 0.577 s |
-| BRKGA | 40.40% | 3.649 s |
+| Method | Median gap to optimum | Median search time | Cases with best median score, ties included |
+| --- | ---: | ---: | ---: |
+| Starting schedule | 53.83% | — | — |
+| Tabu search | 18.84% | 0.555 s | 116 |
+| Iterated local search | 19.78% | 0.615 s | 39 |
+| Variable-neighborhood search | 20.99% | 0.610 s | 23 |
+| GRASP | 21.34% | 0.754 s | 69 |
+| Late-acceptance hill climbing | 40.35% | 0.720 s | 34 |
+| BRKGA | 40.40% | 3.613 s | 11 |
+| Simulated annealing | 44.06% | 0.822 s | 11 |
 
-Tabu search achieved the lowest median score among search methods on 166
-of the 236 cases, counting ties. The
-[per-instance results](generated-results.csv) include the comparison
+The [per-instance results](generated-results.csv) include the comparison
 status and median scores, gaps, and times for every alpha. This run used
 FedHPC revision `633c02f1` and archive SHA-256
 `d00815f3a597eed67ae9ad78ab362c3ed94a08e68cd1cdc6d35fb09e6c190067`.
 
-## Two-instance benchmark with fresh exact solves
+## Initial four-method benchmark with fresh exact solves
 
-Both generated instances in the command above contain 964 jobs. The table
+Both generated instances in the fresh-solve command contain 964 jobs. The table
 shows the median relative gap to the exact weighted optimum across the three
 seeds. The better reference schedule is deterministic.
 

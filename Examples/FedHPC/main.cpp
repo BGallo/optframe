@@ -8,6 +8,7 @@
 #include <OptFrame/Heuristics/ILS/ILSL.hpp>
 #include <OptFrame/Heuristics/SA/BasicSA.hpp>
 #include <OptFrame/Search/InitialSearch.hpp>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <deque>
@@ -22,6 +23,7 @@ namespace fedhpc {
 using namespace optframe;
 using Eval = Evaluation<>;
 using State = std::pair<Genome, Eval>;
+using ScheduleEvaluator = Evaluator<Genome, Eval, State>;
 
 std::ostream& operator<<(std::ostream& out, const Genome& genome) {
   for (int j : genome.order) out << j << "=" << genome.option[j] << " ";
@@ -55,8 +57,7 @@ Edit apply(const Edit& edit, State& state) {
 
 template <class SampleEdit>
 State tabuSearch(State initial, const SampleEdit& sample,
-                 Evaluator<Genome, Eval, State>& evaluator,
-                 const StopCriteria<Eval>& stop) {
+                 ScheduleEvaluator& evaluator, const StopCriteria<Eval>& stop) {
   constexpr int sampleSize = 16;
   constexpr int tenure = 7;
   State best = initial;
@@ -92,6 +93,28 @@ State tabuSearch(State initial, const SampleEdit& sample,
   return best;
 }
 
+State lateAcceptance(State initial, NS<State>& neighborhood,
+                     ScheduleEvaluator& evaluator,
+                     const StopCriteria<Eval>& stop) {
+  std::array<double, 64> history;
+  history.fill(initial.second.evaluation());
+  State best = initial;
+  State current = std::move(initial);
+  size_t slot = 0;
+  while (!stop.shouldStop()) {
+    State candidate = current;
+    neighborhood.randomMove(candidate)->applyUpdate(candidate);
+    evaluator.reevaluate(candidate);
+    const double score = candidate.second.evaluation();
+    if (score <= history[slot] || score <= current.second.evaluation())
+      current = std::move(candidate);
+    history[slot] = current.second.evaluation();
+    slot = (slot + 1) % history.size();
+    if (evaluator.betterStrict(current.second, best.second)) best = current;
+  }
+  return best;
+}
+
 using Keys = std::vector<double>;
 using KeyState = std::pair<Keys, Eval>;
 
@@ -122,8 +145,8 @@ class AnchoredPopulation final : public RandomKeysInitEPop<Eval> {
 };
 
 State brkgaSearch(const Problem& problem, State best,
-                  Evaluator<Genome, Eval, State>& evaluator,
-                  sref<RandGen> random, const StopCriteria<Eval>& stop) {
+                  ScheduleEvaluator& evaluator, sref<RandGen> random,
+                  const StopCriteria<Eval>& stop) {
   const size_t size = problem.jobs.size();
   Keys anchor(2 * size);
   for (size_t rank = 0; rank < size; ++rank) {
@@ -170,15 +193,18 @@ State brkgaSearch(const Problem& problem, State best,
 class SampledDescent final : public LocalSearch<State> {
   sref<GeneralEvaluator<State>> evaluator;
   sref<NS<State>> neighborhood;
+  int missLimit;
 
  public:
   SampledDescent(sref<GeneralEvaluator<State>> evaluator,
-                 sref<NS<State>> neighborhood)
-      : evaluator(evaluator), neighborhood(neighborhood) {}
+                 sref<NS<State>> neighborhood, int missLimit = 64)
+      : evaluator(evaluator),
+        neighborhood(neighborhood),
+        missLimit(missLimit) {}
 
   SearchStatus searchFrom(State& state,
                           const StopCriteria<Eval>& stop) override {
-    for (int misses = 0; misses < 64 && !stop.shouldStop(); ++misses) {
+    for (int misses = 0; misses < missLimit && !stop.shouldStop(); ++misses) {
       auto candidate = state;
       neighborhood->randomMove(candidate)->applyUpdate(candidate);
       evaluator->reevaluate(candidate);
@@ -190,6 +216,111 @@ class SampledDescent final : public LocalSearch<State> {
     return SearchStatus::NO_REPORT;
   }
 };
+
+State variableNeighborhoodSearch(State best, ScheduleEvaluator& evaluator,
+                                 NS<State>& neighborhood,
+                                 LocalSearch<State>& descent,
+                                 const StopCriteria<Eval>& stop,
+                                 RandGen& random) {
+  constexpr std::array strengths{2, 4, 8};
+  descent.searchFrom(best, stop);
+  size_t level = 0;
+  while (!stop.shouldStop()) {
+    State candidate = best;
+    auto& order = candidate.first.order;
+    if (level == 0 && order.size() > 1) {
+      // Insert one job at a distinct position instead of swapping two jobs.
+      const size_t from = random.rand(order.size());
+      size_t to = random.rand(order.size() - 1);
+      if (to >= from) ++to;
+      if (from < to)
+        std::rotate(order.begin() + from, order.begin() + from + 1,
+                    order.begin() + to + 1);
+      else
+        std::rotate(order.begin() + to, order.begin() + from,
+                    order.begin() + from + 1);
+    } else {
+      for (int i = 0; i < strengths[level]; ++i)
+        neighborhood.randomMove(candidate)->applyUpdate(candidate);
+    }
+    candidate.second = evaluator.evaluate(candidate.first);
+    descent.searchFrom(candidate, stop);
+    if (evaluator.betterStrict(candidate.second, best.second)) {
+      best = std::move(candidate);
+      level = 0;
+    } else {
+      level = (level + 1) % strengths.size();
+    }
+  }
+  return best;
+}
+
+Genome greedyRandomized(const Problem& problem, Genome genome, double weight,
+                        RandGen& random) {
+  const double timeWeight = weight / (problem.cheapest - problem.fastest);
+  const double costWeight =
+      (1 - weight) / (problem.fastestCost - problem.cheapestCost);
+  auto free = problem.freeCapacity();
+  std::vector<bool> used(problem.types.size());
+  struct Placement {
+    int option, start;
+    double score;
+  };
+  std::vector<Placement> choices;
+  for (size_t i = 0; i < genome.order.size(); ++i) {
+    const size_t width = std::min<size_t>(4, genome.order.size() - i);
+    const size_t pick = i + random.rand(width);
+    std::rotate(genome.order.begin() + i, genome.order.begin() + pick,
+                genome.order.begin() + pick + 1);
+    const int j = genome.order[i];
+    const auto& job = problem.jobs[j];
+    double low = std::numeric_limits<double>::infinity();
+    double high = -low;
+    choices.clear();
+    for (size_t k = 0; k < job.options.size(); ++k) {
+      const auto& option = job.options[k];
+      const int start = earliestStart(job, option, free[option.type]);
+      if (start < 0) continue;
+      const Units cost =
+          option.cost +
+          (used[option.type] ? 0 : problem.types[option.type].fixedCost);
+      const double score =
+          timeWeight * completionContribution(job, option, start) +
+          costWeight * cost;
+      choices.push_back({static_cast<int>(k), start, score});
+      low = std::min(low, score);
+      high = std::max(high, score);
+    }
+    if (choices.empty()) continue;
+    const double cutoff = low + 0.08 * (high - low);
+    std::erase_if(choices,
+                  [&](const Placement& entry) { return entry.score > cutoff; });
+    const auto& chosen = choices[random.rand(choices.size())];
+    const auto& option = job.options[chosen.option];
+    genome.option[j] = chosen.option;
+    reserve(job, option, chosen.start, free[option.type]);
+    used[option.type] = true;
+  }
+  return genome;
+}
+
+State graspSearch(const Problem& problem, State initial, double alpha,
+                  ScheduleEvaluator& evaluator, LocalSearch<State>& descent,
+                  const StopCriteria<Eval>& stop, RandGen& random) {
+  State best = initial;
+  descent.searchFrom(best, stop);
+  while (!stop.shouldStop()) {
+    const double constructionWeight = (alpha + random.rand01()) / 2;
+    State candidate{
+        greedyRandomized(problem, initial.first, constructionWeight, random),
+        Eval{}};
+    evaluator.reevaluate(candidate);
+    descent.searchFrom(candidate, stop);
+    if (evaluator.betterStrict(candidate.second, best.second))
+      best = std::move(candidate);
+  }
+  return best;
+}
 
 class BudgetedKick final : public ILSLPerturbationLPlus2<State> {
  public:
@@ -218,7 +349,7 @@ State search(const Problem& problem, const std::string& method, double alpha,
     return initial;
 
   sref<RandGen> random{new RandGen(seed)};
-  sref<Evaluator<Genome, Eval, State>> evaluator{
+  sref<ScheduleEvaluator> evaluator{
       new FEvaluator<State, MinOrMax::MINIMIZE>{[&](const Genome& genome) {
         ++evaluations;
         return Eval{problem.score(problem.decode(genome), alpha)};
@@ -242,6 +373,18 @@ State search(const Problem& problem, const std::string& method, double alpha,
   sref<NS<State>> neighborhood{new FNS<State>{[&](const State& state) {
     return std::make_unique<FMove<Edit, State>>(sample(state), apply);
   }}};
+  if (method == "lahc")
+    return lateAcceptance(initial, *neighborhood, *evaluator, stop);
+  if (method == "vns") {
+    SampledDescent descent(evaluator, neighborhood, 32);
+    return variableNeighborhoodSearch(initial, *evaluator, *neighborhood,
+                                      descent, stop, *random);
+  }
+  if (method == "grasp") {
+    SampledDescent descent(evaluator, neighborhood);
+    return graspSearch(problem, initial, alpha, *evaluator, descent, stop,
+                       *random);
+  }
   sref<Constructive<Genome>> constructive{
       new FConstructive<Genome>{[&]() { return initial.first; }}};
   sref<InitialSearch<State>> start{
@@ -267,13 +410,15 @@ int main(int argc, char** argv) {
   try {
     if (argc != 5)
       throw std::runtime_error(
-          "Usage: fedhpc-optframe anchor|sa|ils|tabu|brkga ALPHA SEED BUDGET");
+          "Usage: fedhpc-optframe anchor|sa|ils|tabu|brkga|lahc|vns|grasp "
+          "ALPHA SEED BUDGET");
     const std::string method = argv[1];
     const double alpha = std::stod(argv[2]);
     const auto seed = std::stoul(argv[3]);
     const int budget = std::stoi(argv[4]);
     if ((method != "anchor" && method != "sa" && method != "ils" &&
-         method != "tabu" && method != "brkga") ||
+         method != "tabu" && method != "brkga" && method != "lahc" &&
+         method != "vns" && method != "grasp") ||
         !std::isfinite(alpha) || alpha < 0 || alpha > 1 || budget < 1 ||
         seed > std::numeric_limits<unsigned>::max())
       throw std::runtime_error("Invalid method, alpha, seed or budget");

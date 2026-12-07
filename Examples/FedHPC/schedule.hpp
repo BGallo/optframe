@@ -39,17 +39,47 @@ struct Schedule {
   int missing = 0;
 };
 
+using Capacity = std::vector<std::vector<int>>;
+
+inline int earliestStart(const Job& job, const Option& option,
+                         const std::vector<int>& slots) {
+  if (slots.empty()) return option.first;
+  int start = option.first;
+  for (int slot = start; start <= option.last && slot - start < option.duration;
+       ++slot)
+    if (slots[slot] < job.nodes) start = slot + 1;
+  return start <= option.last ? start : -1;
+}
+
+inline void reserve(const Job& job, const Option& option, int start,
+                    std::vector<int>& slots) {
+  if (slots.empty()) return;
+  for (int offset = 0; offset < option.duration; ++offset)
+    slots[start + offset] -= job.nodes;
+}
+
+inline Units completionContribution(const Job& job, const Option& option,
+                                    int start) {
+  return Units{job.weight} * (Units{start} + option.duration);
+}
+
 struct Problem {
   std::vector<Type> types;
   std::vector<Job> jobs;
   Units fastest, fastestCost, cheapest, cheapestCost;
   Genome fastSeed, cheapSeed;
 
+  Capacity freeCapacity() const {
+    Capacity free;
+    free.reserve(types.size());
+    for (const auto& type : types) free.push_back(type.available);
+    return free;
+  }
+
   // Serial schedule generation with an independent residual-capacity profile
   // for each finite type. Unlimited types can always start at their release.
   Schedule decode(const Genome& genome) const {
-    std::vector<std::vector<int>> free;
-    for (const auto& type : types) free.push_back(type.available);
+    auto free = freeCapacity();
     std::vector<bool> used(types.size());
     Schedule result;
     result.starts.resize(jobs.size(), -1);
@@ -57,20 +87,14 @@ struct Problem {
       const auto& job = jobs[j];
       const auto& option = job.options[genome.option[j]];
       auto& slots = free[option.type];
-      int start = option.first;
-      if (types[option.type].capacity >= 0) {
-        for (int slot = start;
-             start <= option.last && slot - start < option.duration; ++slot)
-          if (slots[slot] < job.nodes) start = slot + 1;
-        if (start > option.last) {
-          ++result.missing;
-          continue;
-        }
-        for (int offset = 0; offset < option.duration; ++offset)
-          slots[start + offset] -= job.nodes;
+      int start = earliestStart(job, option, slots);
+      if (start < 0) {
+        ++result.missing;
+        continue;
       }
+      reserve(job, option, start, slots);
       result.starts[j] = start;
-      result.completion += Units{job.weight} * (Units{start} + option.duration);
+      result.completion += completionContribution(job, option, start);
       result.cost += option.cost;
       if (!used[option.type]) result.cost += types[option.type].fixedCost;
       used[option.type] = true;

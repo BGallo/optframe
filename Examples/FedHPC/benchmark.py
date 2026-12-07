@@ -15,7 +15,7 @@ from fedhpc.data import Instance
 from fedhpc.formulations import SpaceTimeFormulation
 from fedhpc.model import solve_f1, solve_f2, solve_weighted_sum
 
-METHODS = ("anchor", "sa", "ils", "tabu", "brkga")
+METHODS = ("anchor", "sa", "ils", "tabu", "brkga", "lahc", "vns", "grasp")
 
 
 @dataclass(frozen=True)
